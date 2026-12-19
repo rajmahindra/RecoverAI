@@ -1,0 +1,6 @@
+{
+  "name": "Home Alone After Surgery",
+  "description": "AI-powered post-discharge patient monitoring and care management platform converting hospital discharge instructions into verified daily recovery plans, multilingual check-ins, warning-sign alerts, and doctor oversight.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
