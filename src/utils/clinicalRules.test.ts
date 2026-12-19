@@ -196,3 +196,39 @@ test('calculateAdherenceAndProgress and buildDailyScheduleFromExtraction produce
   assert.equal(built[0].scheduledTime, '08:00');
   assert.equal(built[built.length - 1].scheduledTime, '21:00');
 });
+
+test('buildDailyScheduleFromExtraction marks missing medication timing as TBD instead of inventing a time', () => {
+  const built = buildDailyScheduleFromExtraction({
+    patientId: 'p1',
+    planId: 'pl-unclear',
+    recoveryDay: 1,
+    scheduledDate: '2026-12-19',
+    extracted: {
+      medications: [
+        {
+          name: 'Amoxicillin',
+          dosage: 'Unclear',
+          frequency: 'As directed',
+          timing: [],
+          durationDays: null,
+          instructions: 'Confirm dose and schedule with doctor.',
+          unclear: true,
+        },
+      ],
+      woundCareInstructions: [],
+      activityRestrictions: [],
+      dietRecommendations: [],
+      followUpDates: [],
+      emergencyWarningSigns: [],
+      unclearItems: ['Amoxicillin dosage and timing missing'],
+      potentialConflicts: [],
+      sourceSummary: 'Unclear medication note',
+    },
+  });
+
+  const medTask = built.find((t) => t.category === 'medication');
+  assert.ok(medTask);
+  assert.equal(medTask.scheduledTime, 'TBD');
+  assert.match(medTask.description, /Timing needs doctor confirmation/i);
+  assert.equal(built[built.length - 1].scheduledTime, 'TBD');
+});

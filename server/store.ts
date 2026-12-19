@@ -1461,8 +1461,8 @@ export function buildPatientFullBundle(patientId: string): PatientFullBundle | n
     .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
 
   const activePlan =
-    patientPlans.find((p) => p.status === 'verified' || p.status === 'conflict_hold') ??
-    patientPlans[0] ??
+    patientPlans.find((p) => p.status === 'verified') ??
+    patientPlans.find((p) => p.status === 'conflict_hold') ??
     null;
   const pendingPlans = patientPlans.filter(
     (p) => p.status === 'pending_review' || p.status === 'conflict_hold' || p.status === 'draft'

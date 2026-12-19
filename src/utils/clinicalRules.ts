@@ -440,13 +440,13 @@ export function buildDailyScheduleFromExtraction(params: {
   };
 
   for (const med of params.extracted.medications) {
-    const times = med.timing && med.timing.length > 0 ? med.timing : ['08:00'];
+    const times = med.timing && med.timing.length > 0 ? med.timing : ['TBD'];
     for (const time of times) {
       addTask(
         time,
         'medication',
         `Take ${med.name} (${med.dosage || 'dosage needs verification'})`,
-        `${med.frequency}. ${med.instructions}`.trim()
+        `${med.frequency}${time === 'TBD' ? ' · Timing needs doctor confirmation' : ''}. ${med.instructions}`.trim()
       );
     }
   }
@@ -473,5 +473,10 @@ export function buildDailyScheduleFromExtraction(params: {
     'Answer a few short questions about pain, fever, and wound comfort.'
   );
 
-  return tasks.sort((a, b) => a.scheduledTime.localeCompare(b.scheduledTime));
+  return tasks.sort((a, b) => {
+    if (a.scheduledTime === 'TBD' && b.scheduledTime === 'TBD') return 0;
+    if (a.scheduledTime === 'TBD') return 1;
+    if (b.scheduledTime === 'TBD') return -1;
+    return a.scheduledTime.localeCompare(b.scheduledTime);
+  });
 }

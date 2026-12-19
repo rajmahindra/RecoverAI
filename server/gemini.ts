@@ -24,9 +24,115 @@ function handleGeminiError(error: unknown): never {
     throw error;
   }
   const message = error instanceof Error ? error.message : String(error);
-  const err = new Error(`Gemini AI request failed: ${message}`);
-  (err as Error & { statusCode?: number }).statusCode = 502;
+  const rawStatus =
+    error && typeof error === 'object' && 'status' in error
+      ? Number((error as { status?: number }).status)
+      : NaN;
+
+  let statusCode = 502;
+  let friendly = `Gemini AI request failed: ${message}`;
+
+  if (rawStatus === 401 || rawStatus === 403 || /API_KEY_INVALID|permission|unauthenticated/i.test(message)) {
+    statusCode = 503;
+    friendly = 'Gemini API key appears invalid or lacks permission. Check GEMINI_API_KEY in Settings > Secrets.';
+  } else if (rawStatus === 429 || /quota|rate limit|resource_exhausted/i.test(message)) {
+    statusCode = 429;
+    friendly = 'Gemini AI rate limit reached. Please wait a moment and try again.';
+  } else if (rawStatus === 404 || /model.*not found/i.test(message)) {
+    statusCode = 502;
+    friendly = `Configured Gemini model (${GEMINI_MODEL}) is unavailable. Please retry or check model access.`;
+  } else if (/timeout|timed out|abort/i.test(message)) {
+    statusCode = 504;
+    friendly = 'Gemini AI took too long to process the document. Try a smaller file or clearer image.';
+  }
+
+  const err = new Error(friendly);
+  (err as Error & { statusCode?: number }).statusCode = statusCode;
   throw err;
+}
+
+function parseJsonObject<T>(rawText: string | undefined): T {
+  const cleaned = (rawText ?? '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+  if (!cleaned) {
+    const err = new Error('Model returned an empty extraction result.');
+    (err as Error & { statusCode?: number }).statusCode = 502;
+    throw err;
+  }
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const err = new Error('Model returned malformed JSON. Please retry the extraction.');
+    (err as Error & { statusCode?: number }).statusCode = 502;
+    throw err;
+  }
+}
+
+function normalizeExtractedData(raw: Partial<ExtractedDischargeData>): ExtractedDischargeData {
+  return {
+    medications: Array.isArray(raw.medications)
+      ? raw.medications
+          .filter((m): m is NonNullable<typeof m> => Boolean(m && typeof m.name === 'string' && m.name.trim()))
+          .map((m) => ({
+            name: m.name.trim(),
+            dosage: typeof m.dosage === 'string' && m.dosage.trim() ? m.dosage.trim() : 'Unclear',
+            frequency: typeof m.frequency === 'string' && m.frequency.trim() ? m.frequency.trim() : 'Unclear',
+            timing: Array.isArray(m.timing)
+              ? m.timing.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).map((t) => t.trim())
+              : [],
+            durationDays: typeof m.durationDays === 'number' && Number.isFinite(m.durationDays) ? m.durationDays : null,
+            instructions: typeof m.instructions === 'string' ? m.instructions.trim() : '',
+            unclear: Boolean(m.unclear),
+            clarificationQuestion: typeof m.clarificationQuestion === 'string' && m.clarificationQuestion.trim()
+              ? m.clarificationQuestion.trim()
+              : undefined,
+            sourceCondition: typeof m.sourceCondition === 'string' && m.sourceCondition.trim()
+              ? m.sourceCondition.trim()
+              : undefined,
+          }))
+      : [],
+    woundCareInstructions: Array.isArray(raw.woundCareInstructions)
+      ? raw.woundCareInstructions.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [],
+    activityRestrictions: Array.isArray(raw.activityRestrictions)
+      ? raw.activityRestrictions.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [],
+    dietRecommendations: Array.isArray(raw.dietRecommendations)
+      ? raw.dietRecommendations.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [],
+    followUpDates: Array.isArray(raw.followUpDates)
+      ? raw.followUpDates
+          .filter((f): f is NonNullable<typeof f> => Boolean(f && typeof f.date === 'string' && typeof f.purpose === 'string'))
+          .map((f) => ({
+            date: f.date.trim(),
+            purpose: f.purpose.trim(),
+            location: typeof f.location === 'string' && f.location.trim() ? f.location.trim() : undefined,
+          }))
+      : [],
+    emergencyWarningSigns: Array.isArray(raw.emergencyWarningSigns)
+      ? raw.emergencyWarningSigns.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [],
+    unclearItems: Array.isArray(raw.unclearItems)
+      ? raw.unclearItems.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [],
+    potentialConflicts: Array.isArray(raw.potentialConflicts)
+      ? raw.potentialConflicts
+          .filter((c): c is NonNullable<typeof c> => Boolean(c && typeof c.description === 'string'))
+          .map((c) => ({
+            category: c.category === 'medication' || c.category === 'diet' || c.category === 'activity' || c.category === 'missing_info'
+              ? c.category
+              : 'missing_info',
+            description: c.description.trim(),
+            severity: c.severity === 'high' ? 'high' : 'moderate',
+          }))
+      : [],
+    sourceSummary: typeof raw.sourceSummary === 'string' && raw.sourceSummary.trim()
+      ? raw.sourceSummary.trim()
+      : 'Extracted discharge instructions awaiting clinician verification.',
+  };
 }
 
 const DISCHARGE_EXTRACTION_SCHEMA = {
@@ -145,6 +251,9 @@ ${params.rawText ? `Discharge text:\n${params.rawText}` : 'See attached discharg
       input: inputBlocks,
       system_instruction:
         'You are a careful clinical discharge instruction extraction tool. Return strictly valid JSON matching the requested schema. Never invent dosages or medical advice.',
+      generation_config: {
+        thinking_level: 'low',
+      },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -153,11 +262,8 @@ ${params.rawText ? `Discharge text:\n${params.rawText}` : 'See attached discharg
       store: false,
     });
 
-    const rawJson = interaction.output_text?.trim();
-    if (!rawJson) {
-      throw new Error('Model returned an empty extraction result.');
-    }
-    return JSON.parse(rawJson) as ExtractedDischargeData;
+    const parsed = parseJsonObject<Partial<ExtractedDischargeData>>(interaction.output_text);
+    return normalizeExtractedData(parsed);
   } catch (error) {
     handleGeminiError(error);
   }

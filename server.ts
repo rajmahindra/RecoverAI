@@ -50,10 +50,40 @@ const PORT = 3000;
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 
-// Security headers suitable for AI Studio iframe preview
-app.use((_req, res, next) => {
+// Security headers & origin-scoped CORS suitable for AI Studio iframe preview
+function isAllowedOrigin(origin: string, reqHost?: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (reqHost && parsed.host === reqHost) return true;
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') return true;
+    if (parsed.hostname.endsWith('.run.app')) return true;
+    const configuredAppUrl = process.env.APP_URL?.trim();
+    if (configuredAppUrl && configuredAppUrl !== 'MY_APP_URL') {
+      const appOrigin = new URL(configuredAppUrl).origin;
+      if (parsed.origin === appOrigin) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
+  const origin = req.headers.origin;
+  if (origin && isAllowedOrigin(origin, req.headers.host)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
   next();
 });
 
@@ -61,15 +91,34 @@ const ALLOWED_UPLOAD_MIMES = new Set([
   'application/pdf',
   'image/png',
   'image/jpeg',
+  'image/jpg',
   'image/webp',
   'text/plain',
 ]);
+
+const EXT_TO_MIME: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.txt': 'text/plain',
+};
+
+function resolveUploadMimeType(file: Express.Multer.File): string | null {
+  const mime = (file.mimetype || '').toLowerCase().trim();
+  if (mime === 'image/jpg') return 'image/jpeg';
+  if (mime.startsWith('text/')) return 'text/plain';
+  if (ALLOWED_UPLOAD_MIMES.has(mime)) return mime;
+  const ext = path.extname(file.originalname || '').toLowerCase();
+  return EXT_TO_MIME[ext] ?? null;
+}
 
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    if (ALLOWED_UPLOAD_MIMES.has(file.mimetype)) {
+    if (resolveUploadMimeType(file)) {
       cb(null, true);
     } else {
       cb(new Error('Unsupported file type. Upload a PDF, PNG, JPEG, WebP, or TXT file.'));
@@ -700,16 +749,29 @@ app.post(
     let docType: 'pdf' | 'image' | 'text' = 'text';
 
     if (file) {
-      if (file.mimetype === 'text/plain') {
+      if (!file.buffer || file.buffer.length === 0) {
+        res.status(400).json({ error: 'The uploaded file appears to be empty. Please choose a valid file.' });
+        return;
+      }
+      const resolvedMime = resolveUploadMimeType(file);
+      if (!resolvedMime) {
+        res.status(400).json({ error: 'Unsupported file type. Upload a PDF, PNG, JPEG, WebP, or TXT file.' });
+        return;
+      }
+      if (resolvedMime === 'text/plain') {
         textPayload = `${textPayload}\n${file.buffer.toString('utf8')}`.trim();
+        if (!textPayload) {
+          res.status(400).json({ error: 'The uploaded text file contains no readable instructions.' });
+          return;
+        }
         docType = 'text';
-      } else if (file.mimetype === 'application/pdf') {
+      } else if (resolvedMime === 'application/pdf') {
         fileBase64 = file.buffer.toString('base64');
-        fileMimeType = file.mimetype;
+        fileMimeType = 'application/pdf';
         docType = 'pdf';
       } else {
         fileBase64 = file.buffer.toString('base64');
-        fileMimeType = file.mimetype;
+        fileMimeType = resolvedMime;
         docType = 'image';
       }
     }
@@ -805,7 +867,7 @@ app.post(
           name: m.name,
           dosage: m.dosage || 'Unclear',
           frequency: m.frequency,
-          timing: m.timing.length > 0 ? m.timing : ['08:00'],
+          timing: m.timing,
           durationDays: m.durationDays ?? 7,
           instructions: m.instructions,
           sourceCondition: m.sourceCondition || conditionLabel || 'Uploaded discharge',
@@ -820,7 +882,7 @@ app.post(
         ...ruleConflicts,
         ...extracted.potentialConflicts.map((c) => ({
           category: c.category,
-          title: `AI-flagged ${c.category} review item`,
+          title: `AI-flagged ${c.category.replace(/_/g, ' ')} review item`,
           description: c.description,
           conflictingSources: [file?.originalname || 'Uploaded discharge', ...existingConditions],
           clarificationRequest: 'Please review and confirm instruction safety before plan activation.',
@@ -892,9 +954,10 @@ app.post(
         previewTasks,
       });
     } catch (err) {
-      res.status(errorStatus(err)).json({
-        error: err instanceof Error ? err.message : 'Unable to extract discharge instructions.',
-      });
+      const status = errorStatus(err);
+      const message = err instanceof Error ? err.message : 'Unable to extract discharge instructions.';
+      console.error(`[discharge/extract] HTTP ${status}: ${message}`);
+      res.status(status).json({ error: message });
     }
   }
 );
@@ -987,8 +1050,9 @@ app.post('/api/patients/:patientId/assistant', requireAuth, async (req, res) => 
           .map((a) => `${a.title} on ${a.date} at ${a.time} (${a.location})`),
         warningSigns: bundle.activePlan?.emergencyWarningSigns ?? [],
         pendingReviewNote:
-          bundle.activePlan?.status === 'conflict_hold'
-            ? 'Some instructions are currently paused awaiting doctor conflict review.'
+          bundle.activePlan?.status === 'conflict_hold' ||
+          bundle.pendingPlans.some((p) => p.status === 'conflict_hold')
+            ? 'Some newly uploaded instructions are currently paused awaiting doctor conflict review.'
             : undefined,
       },
     });
@@ -1436,14 +1500,29 @@ app.patch('/api/admin/settings', requireAuth, requireRole('admin'), (req, res) =
   res.json({ settings: db.settings });
 });
 
-// Handle multer errors cleanly
-app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+// Handle upload, JSON parse, and API errors cleanly
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
   if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      res.status(413).json({ error: 'File is too large. Please upload a file smaller than 5 MB.' });
+      return;
+    }
     res.status(400).json({ error: `Upload error: ${err.message}` });
+    return;
+  }
+  if (err instanceof SyntaxError && 'body' in err) {
+    res.status(400).json({ error: 'Invalid JSON request payload.' });
     return;
   }
   if (err instanceof Error && /Unsupported file type/.test(err.message)) {
     res.status(400).json({ error: err.message });
+    return;
+  }
+  if (req.path.startsWith('/api/')) {
+    console.error(`[api error] ${req.method} ${req.path}:`, err instanceof Error ? err.message : String(err));
+    res.status(errorStatus(err)).json({
+      error: err instanceof Error ? err.message : 'Unexpected server error.',
+    });
     return;
   }
   next(err);
